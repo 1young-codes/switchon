@@ -167,11 +167,13 @@ const P = {
     return Array.isArray(s.fasting_overrides[String(w)]) || (w === 4 && !!s.week4_count);
   },
 
-  // 단식 여부가 rules.json 기본값과 다르면 주차의 normal/fasting 끼니를 씀
+  // 그날 끼니가 단식 여부와 맞으면 그대로, 안 맞으면(단식일을 옮겼거나
+  // rules.json에서 is_fasting_day만 바꿨을 때) 주차의 normal/fasting 끼니를 씀
   meals(n) {
     const d = P.day(n);
     const fasting = P.isFasting(n);
-    if (fasting === !!d.is_fasting_day) return d.meals;
+    const hasFastMeal = Object.values(d.meals).includes('공복유지');
+    if (fasting === hasFastMeal) return d.meals;
     const w = P.week(d.week);
     return (fasting ? w.fasting_day_meals : w.normal_day_meals) || d.meals;
   },
@@ -279,8 +281,21 @@ function checkRow(id, labelHtml, extraHtml) {
   </div>`;
 }
 
+// 규칙 문구 속 근거 표시 "(V, SW-20)", "(SW-08)" 등은 개발 참고용이라 화면에서는 뺌
+//   "(카페인 주의, SW-08)" → "(카페인 주의)",  "… 된다 (V)." → "… 된다."
+function clean(s) {
+  const isRef = part => /SW-\d+/.test(part) || /^[ABCDNPV](\s+[\d:]+)?$/.test(part.trim());
+  return String(s).replace(/\s*\(([^()]*)\)/g, (whole, inner) => {
+    const parts = inner.split(',');
+    if (!parts.some(isRef)) return whole;
+    const kept = parts.filter(p => !isRef(p)).map(p => p.trim()).filter(Boolean);
+    return kept.length ? ` (${kept.join(', ')})` : '';
+  });
+}
+const txt = s => esc(clean(s));
+
 function listHtml(items) {
-  return `<ul class="notes">${items.map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
+  return `<ul class="notes">${items.map(x => `<li>${txt(x)}</li>`).join('')}</ul>`;
 }
 
 function render() {
@@ -354,7 +369,7 @@ function viewDay(date, n) {
 
   if (fasting) {
     html += `<div class="fasting-banner">단식일 (${fs.hours_min}~${fs.hours_target}시간)
-      <small>${esc(RULES.meta.fasting_rule || '')}</small></div>`;
+      <small>${txt(RULES.meta.fasting_rule || '')}</small></div>`;
   }
 
   // 진행 막대
@@ -381,7 +396,7 @@ function viewDay(date, n) {
       : esc(type);
     const label = `<span class="meal-slot">${esc(slot)}</span>
       <button class="desc-btn" data-action="toggle-desc" data-key="${esc(key)}">${nameHtml}</button>
-      ${App.openDesc[key] && desc ? `<div class="desc">${esc(desc)}</div>` : ''}`;
+      ${App.openDesc[key] && desc ? `<div class="desc">${txt(desc)}</div>` : ''}`;
     html += `<div class="meal">${checkRow('meal_' + slot, label)}</div>`;
   }
   html += `<p class="hint">끼니 이름을 누르면 설명이 나와요.</p></section>`;
@@ -395,7 +410,7 @@ function viewDay(date, n) {
       const cnt = Store.countInDates(weekDates, t.id);
       extra = `<span class="count ${cnt >= t.weekly_target ? 'done' : ''}">이번 주 ${cnt}/${t.weekly_target}</span>`;
     }
-    html += checkRow(t.id, esc(t.label), extra);
+    html += checkRow(t.id, txt(t.label), extra);
   }
   html += `</section>`;
 
@@ -442,7 +457,7 @@ function viewPrep(date, n) {
         const cnt = Store.countInDates(windowDates, t.id);
         extra = `<span class="count ${cnt >= t.weekly_target ? 'done' : ''}">준비기 ${cnt}/${t.weekly_target}</span>`;
       }
-      html += checkRow(t.id, esc(t.label), extra);
+      html += checkRow(t.id, txt(t.label), extra);
     }
     html += `</section>`;
     if (prep.notes && prep.notes.length) {
@@ -678,7 +693,7 @@ function weekEndCard(ctx) {
     ? `<button class="big" data-action="repeat-week">다음 주에 이 주차 한 번 더 하기</button>`
     : '';
   return `<section class="card notice"><h2>${ctx.d.week}주차 마무리 확인</h2>
-    <p>${esc(ctx.w.end_of_week_check)}</p>${btn}</section>`;
+    <p>${txt(ctx.w.end_of_week_check)}</p>${btn}</section>`;
 }
 
 // 1주차: 준비기로 돌아가기
