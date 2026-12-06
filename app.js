@@ -1,0 +1,576 @@
+'use strict';
+/*
+ * 스위치온 28일 체크리스트
+ *
+ * 구역
+ *   1. 날짜 도우미 (휴대폰 현지 날짜만 사용)
+ *   2. 저장 (localStorage)
+ *   3. 규칙 계산 (일차, 단식일, 끼니, 할 일)
+ *   4. 화면 도우미 (모달, 그리기)
+ *   5. 화면: 처음 설정 / 준비기 / 오늘 / 완료
+ *   6. 단식일 옮기기, 4주차 횟수
+ *   7. 조정 (4일차 건너뛰기, 주차 반복, 준비기로 돌아가기)
+ *   8. 달력
+ *   9. 설정
+ *  10. 버튼 동작 연결, 시작
+ *
+ * 규칙은 모두 rules.json에서 읽습니다. 코드 안에 규칙을 적지 않습니다.
+ */
+
+// ===================================================================
+// 1. 날짜 도우미
+//    날짜는 항상 "YYYY-MM-DD" 문자열. toISOString()은 쓰지 않습니다
+//    (UTC로 바뀌어 한국 시간 오전 9시 전에 하루가 밀림).
+// ===================================================================
+const DateUtil = {
+  fromDate(d) {
+    return d.getFullYear() + '-' +
+      String(d.getMonth() + 1).padStart(2, '0') + '-' +
+      String(d.getDate()).padStart(2, '0');
+  },
+  today() {
+    return DateUtil.fromDate(new Date());
+  },
+  toDate(s) {
+    const [y, m, d] = s.split('-').map(Number);
+    return new Date(y, m - 1, d);
+  },
+  add(s, n) {
+    const d = DateUtil.toDate(s);
+    d.setDate(d.getDate() + n);
+    return DateUtil.fromDate(d);
+  },
+  // a − b (일수). 서머타임 영향을 받지 않도록 연·월·일 숫자로만 계산
+  diff(a, b) {
+    const [ya, ma, da] = a.split('-').map(Number);
+    const [yb, mb, db] = b.split('-').map(Number);
+    return Math.round((Date.UTC(ya, ma - 1, da) - Date.UTC(yb, mb - 1, db)) / 86400000);
+  },
+  isValid(s) {
+    if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    return DateUtil.fromDate(DateUtil.toDate(s)) === s;
+  },
+  label(s) {
+    const d = DateUtil.toDate(s);
+    const w = '일월화수목금토'[d.getDay()];
+    return `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${w})`;
+  },
+  short(s) {
+    const d = DateUtil.toDate(s);
+    const w = '일월화수목금토'[d.getDay()];
+    return `${d.getMonth() + 1}/${d.getDate()}(${w})`;
+  },
+};
+
+// ===================================================================
+// 2. 저장
+//    switchon.settings: 시작일, 조정값, 선택 항목, 단식일 설정
+//    switchon.checks:   { "2026-12-03": ["meal_아침", "water", ...] }
+// ===================================================================
+const KEY_SETTINGS = 'switchon.settings';
+const KEY_CHECKS = 'switchon.checks';
+
+function readJSON(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v ? JSON.parse(v) : fallback;
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function normalizeSettings(s) {
+  return {
+    startDate: s.startDate,
+    adjustments: Array.isArray(s.adjustments) ? s.adjustments : [],
+    optionalOff: Array.isArray(s.optionalOff) ? s.optionalOff : [],
+    fasting_overrides: (s.fasting_overrides && typeof s.fasting_overrides === 'object') ? s.fasting_overrides : {},
+    week4_count: s.week4_count || null,
+  };
+}
+
+const Store = {
+  settings: null,
+  checks: {},
+
+  load() {
+    const s = readJSON(KEY_SETTINGS, null);
+    this.settings = (s && DateUtil.isValid(s.startDate)) ? normalizeSettings(s) : null;
+    const c = readJSON(KEY_CHECKS, {});
+    this.checks = (c && typeof c === 'object') ? c : {};
+  },
+  saveSettings() {
+    localStorage.setItem(KEY_SETTINGS, JSON.stringify(this.settings));
+  },
+  saveChecks() {
+    localStorage.setItem(KEY_CHECKS, JSON.stringify(this.checks));
+  },
+  isChecked(date, id) {
+    return (this.checks[date] || []).includes(id);
+  },
+  setChecked(date, id, on) {
+    const list = (this.checks[date] || []).filter(x => x !== id);
+    if (on) list.push(id);
+    if (list.length) this.checks[date] = list;
+    else delete this.checks[date];
+    this.saveChecks();
+  },
+  countInDates(dates, id) {
+    return dates.filter(d => this.isChecked(d, id)).length;
+  },
+};
+
+// ===================================================================
+// 3. 규칙 계산
+// ===================================================================
+let RULES = null;
+
+const P = {
+  // 일차 = (날짜 − 시작일) + 1 + (그 날짜 이상에 해당하는 조정값 합)
+  dayNumber(date) {
+    const s = Store.settings;
+    let n = DateUtil.diff(date, s.startDate) + 1;
+    for (const a of s.adjustments) {
+      if (date >= a.from) n += a.delta;
+    }
+    return n;
+  },
+  day(n) {
+    return RULES.days.find(d => d.day === n);
+  },
+  week(w) {
+    return RULES.weeks.find(x => x.week === w);
+  },
+  weekOfDay(n) {
+    return P.day(n).week;
+  },
+  daysOfWeek(w) {
+    return RULES.days.filter(d => d.week === w).map(d => d.day);
+  },
+
+  // 단식일: 사용자 설정(fasting_overrides) → 4주차 횟수(week4_count) → rules.json 기본값
+  fastingDaysOfWeek(w) {
+    const s = Store.settings;
+    const ov = s.fasting_overrides[String(w)];
+    if (Array.isArray(ov)) return ov.slice().sort((a, b) => a - b);
+    if (w === 4 && s.week4_count) {
+      const opt = RULES.fasting_settings.week4_options[String(s.week4_count)];
+      if (Array.isArray(opt)) return opt.slice().sort((a, b) => a - b);
+    }
+    return RULES.days.filter(d => d.week === w && d.is_fasting_day).map(d => d.day);
+  },
+  isFasting(n) {
+    return P.fastingDaysOfWeek(P.weekOfDay(n)).includes(n);
+  },
+  isFastingChanged(w) {
+    const s = Store.settings;
+    return Array.isArray(s.fasting_overrides[String(w)]) || (w === 4 && !!s.week4_count);
+  },
+
+  // 단식 여부가 rules.json 기본값과 다르면 주차의 normal/fasting 끼니를 씀
+  meals(n) {
+    const d = P.day(n);
+    const fasting = P.isFasting(n);
+    if (fasting === !!d.is_fasting_day) return d.meals;
+    const w = P.week(d.week);
+    return (fasting ? w.fasting_day_meals : w.normal_day_meals) || d.meals;
+  },
+
+  tasks(week) {
+    const off = Store.settings.optionalOff;
+    return RULES.daily_tasks.filter(t =>
+      (!t.from_week || week >= t.from_week) &&
+      !(t.optional && off.includes(t.id)));
+  },
+
+  // 이 날짜가 속한 주(7일)의 날짜들
+  weekDates(date, n) {
+    const first = DateUtil.add(date, -((n - 1) % 7));
+    return [0, 1, 2, 3, 4, 5, 6].map(i => DateUtil.add(first, i));
+  },
+
+  itemIds(n) {
+    const meals = Object.keys(P.meals(n)).map(slot => 'meal_' + slot);
+    const tasks = P.tasks(P.weekOfDay(n)).map(t => t.id);
+    return meals.concat(tasks);
+  },
+
+  completion(date) {
+    const n = P.dayNumber(date);
+    if (n < 1 || n > 28) return null;
+    const ids = P.itemIds(n);
+    const done = ids.filter(id => Store.isChecked(date, id)).length;
+    return { done, total: ids.length };
+  },
+
+  // special_rules의 applies 문구("1~3일차", "2주차 끝", "4주차")로 해당 날짜 찾기
+  specialRules(n, week) {
+    return (RULES.special_rules || []).filter(r => {
+      const a = r.applies || '';
+      let m = a.match(/(\d+)\s*~\s*(\d+)\s*일차/);
+      if (m) return n >= +m[1] && n <= +m[2];
+      m = a.match(/(\d+)\s*주차\s*끝/);
+      if (m) return n === Math.max(...P.daysOfWeek(+m[1]));
+      m = a.match(/(\d+)\s*주차/);
+      if (m) return week === +m[1];
+      m = a.match(/(\d+)\s*일차/);
+      if (m) return n === +m[1];
+      return false;
+    });
+  },
+};
+
+// ===================================================================
+// 4. 화면 도우미
+// ===================================================================
+const $ = sel => document.querySelector(sel);
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+const App = {
+  view: 'day',      // 'day' | 'calendar' | 'settings'
+  date: null,       // 보고 있는 날짜
+  openDesc: {},     // 펼친 끼니 설명
+};
+
+function go(view, date) {
+  App.view = view;
+  if (date) App.date = date;
+  render();
+  window.scrollTo(0, 0);
+}
+
+// 모달: buttons = [{ label, cls, disabled, why, onClick }]
+function openModal(title, bodyHtml, buttons) {
+  $('#modal-title').textContent = title;
+  $('#modal-body').innerHTML = bodyHtml || '';
+  const box = $('#modal-actions');
+  box.innerHTML = '';
+  for (const b of buttons) {
+    const el = document.createElement('button');
+    el.className = b.cls || '';
+    el.disabled = !!b.disabled;
+    el.innerHTML = esc(b.label) + (b.why ? `<span class="why">${esc(b.why)}</span>` : '');
+    el.addEventListener('click', () => {
+      if (b.onClick) b.onClick();
+      else closeModal();
+    });
+    box.appendChild(el);
+  }
+  $('#modal').hidden = false;
+}
+function closeModal() {
+  $('#modal').hidden = true;
+}
+function showMessage(text, title) {
+  openModal(title || '안내', `<p>${esc(text)}</p>`, [{ label: '확인', cls: 'primary' }]);
+}
+
+function checkRow(id, labelHtml, extraHtml) {
+  const checked = Store.isChecked(App.date, id) ? 'checked' : '';
+  const domId = 'chk_' + id;
+  return `<div class="check">
+    <input type="checkbox" id="${esc(domId)}" data-check="${esc(id)}" ${checked}>
+    <label for="${esc(domId)}">${labelHtml}</label>
+    ${extraHtml || ''}
+  </div>`;
+}
+
+function listHtml(items) {
+  return `<ul class="notes">${items.map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
+}
+
+function render() {
+  const main = $('#main');
+  const openFolds = [...document.querySelectorAll('details[id][open]')].map(d => d.id);
+
+  if (!Store.settings) {
+    $('#tabs').hidden = true;
+    $('#daynav').hidden = true;
+    main.innerHTML = viewSetup();
+    return;
+  }
+
+  $('#tabs').hidden = false;
+  for (const b of document.querySelectorAll('#tabs button')) {
+    b.classList.toggle('active', b.dataset.view === App.view);
+  }
+  $('#daynav').hidden = App.view !== 'day';
+
+  if (App.view === 'calendar') main.innerHTML = viewCalendar();
+  else if (App.view === 'settings') main.innerHTML = viewSettings();
+  else main.innerHTML = viewDate(App.date);
+
+  for (const id of openFolds) {
+    const el = document.getElementById(id);
+    if (el) el.open = true;
+  }
+}
+
+// ===================================================================
+// 5. 화면: 처음 설정 / 준비기 / 오늘 / 완료
+// ===================================================================
+function viewSetup() {
+  const def = DateUtil.add(DateUtil.today(), RULES.prep_phase ? RULES.prep_phase.days_before_start : 7);
+  return `<section class="card" style="margin-top:24px">
+    <h2>스위치온 28일 체크리스트</h2>
+    <p>
+      <label for="setup-start"><b>시작일</b></label><br>
+      <input type="date" id="setup-start" value="${def}">
+    </p>
+    <p class="hint">시작 전 1주는 준비기예요. 바로 시작해도 됩니다.</p>
+    <button class="primary big" data-action="setup-start">시작하기</button>
+  </section>`;
+}
+
+function headHtml(date, line) {
+  const today = DateUtil.today();
+  const tag = date === today ? ' <span class="badge">오늘</span>' : '';
+  return `<div class="head">
+    <div class="date">${esc(DateUtil.label(date))}${tag}</div>
+    <div class="daynum">${line}</div>
+  </div>`;
+}
+
+function viewDate(date) {
+  const n = P.dayNumber(date);
+  if (n < 1) return viewPrep(date, n);
+  if (n > 28) return viewDone(date, n);
+  return viewDay(date, n);
+}
+
+function viewDay(date, n) {
+  const d = P.day(n);
+  const w = P.week(d.week);
+  const fasting = P.isFasting(n);
+  const isToday = date === DateUtil.today();
+  const fs = RULES.fasting_settings;
+  const ctx = { date, n, d, w, fasting, isToday };
+
+  let html = headHtml(date, `${n}일차 · ${d.week}주차 (${esc(d.phase)})`);
+
+  if (fasting) {
+    html += `<div class="fasting-banner">단식일 (${fs.hours_min}~${fs.hours_target}시간)
+      <small>${esc(RULES.meta.fasting_rule || '')}</small></div>`;
+  }
+
+  // 진행 막대
+  html += `<div class="progress"><div style="width:${(n / 28 * 100).toFixed(1)}%"></div></div>
+    <div class="progress-label"><span>${esc(w.goal || '')}</span><span>${n}/28</span></div>`;
+
+  // 완료율
+  const c = P.completion(date);
+  const pct = c.total ? Math.round(c.done / c.total * 100) : 0;
+  html += `<section class="card"><b>${isToday ? '오늘의' : '이 날의'} 완료율</b>
+    <span style="float:right"><b>${c.done}/${c.total}</b> (${pct}%)</span></section>`;
+
+  html += adjustNoticeCards(ctx);
+
+  // 식단
+  const meals = P.meals(n);
+  html += `<section class="card"><h2>식단</h2>`;
+  for (const [slot, type] of Object.entries(meals)) {
+    const key = date + '_' + slot;
+    const isFastMeal = type === '공복유지';
+    const desc = RULES.meal_types[type] || '';
+    const nameHtml = isFastMeal
+      ? `<span class="fast">공복유지 · 먹지 않기 성공</span>`
+      : esc(type);
+    const label = `<span class="meal-slot">${esc(slot)}</span>
+      <button class="desc-btn" data-action="toggle-desc" data-key="${esc(key)}">${nameHtml}</button>
+      ${App.openDesc[key] && desc ? `<div class="desc">${esc(desc)}</div>` : ''}`;
+    html += `<div class="meal">${checkRow('meal_' + slot, label)}</div>`;
+  }
+  html += `<p class="hint">끼니 이름을 누르면 설명이 나와요.</p></section>`;
+
+  // 오늘 할 일
+  const weekDates = P.weekDates(date, n);
+  html += `<section class="card"><h2>${isToday ? '오늘' : '이 날'} 할 일</h2>`;
+  for (const t of P.tasks(d.week)) {
+    let extra = '';
+    if (t.weekly_target) {
+      const cnt = Store.countInDates(weekDates, t.id);
+      extra = `<span class="count ${cnt >= t.weekly_target ? 'done' : ''}">이번 주 ${cnt}/${t.weekly_target}</span>`;
+    }
+    html += checkRow(t.id, esc(t.label), extra);
+  }
+  html += `</section>`;
+
+  html += fastingControls(ctx);
+  html += week4Card(ctx);
+  html += weekEndCard(ctx);
+
+  // 메모
+  const notes = (d.notes || []).concat(w.notes || []);
+  const rules = P.specialRules(n, d.week).map(r => r.rule);
+  if (notes.length || rules.length) {
+    html += `<section class="card"><h2>메모</h2>${listHtml(notes)}`;
+    if (rules.length) html += `<h3>참고 규칙</h3>${listHtml(rules)}`;
+    html += `</section>`;
+  }
+
+  html += week1ResetCard(ctx);
+
+  // 접는 메뉴
+  const allowed = d.allowed_foods_override || w.allowed_foods_cumulative || [];
+  html += `<details class="fold" id="fold-allowed"><summary>먹어도 되는 음식 (${allowed.length})</summary>${listHtml(allowed)}</details>`;
+  html += `<details class="fold" id="fold-forbidden"><summary>먹으면 안 되는 음식 (${(w.forbidden || []).length})</summary>${listHtml(w.forbidden || [])}</details>`;
+
+  return html;
+}
+
+function viewPrep(date, n) {
+  const prep = RULES.prep_phase || { days_before_start: 7, tasks: [], notes: [] };
+  const dday = 1 - n;                       // 1일차까지 남은 날
+  const day1 = DateUtil.add(date, dday);
+  let html = headHtml(date, `준비기 D-${dday}`);
+  html += `<section class="card big-center">
+    <div class="dday">D-${dday}</div>
+    <div>1일차 시작: ${esc(DateUtil.label(day1))}</div>
+  </section>`;
+
+  if (dday <= prep.days_before_start) {
+    const windowDates = [];
+    for (let i = prep.days_before_start; i >= 1; i--) windowDates.push(DateUtil.add(day1, -i));
+    html += `<section class="card"><h2>${esc(prep.label || '준비기')}</h2>`;
+    for (const t of prep.tasks) {
+      let extra = '';
+      if (t.weekly_target) {
+        const cnt = Store.countInDates(windowDates, t.id);
+        extra = `<span class="count ${cnt >= t.weekly_target ? 'done' : ''}">준비기 ${cnt}/${t.weekly_target}</span>`;
+      }
+      html += checkRow(t.id, esc(t.label), extra);
+    }
+    html += `</section>`;
+    if (prep.notes && prep.notes.length) {
+      html += `<section class="card"><h2>메모</h2>${listHtml(prep.notes)}</section>`;
+    }
+  } else {
+    html += `<p class="hint" style="text-align:center">준비기는 시작 ${prep.days_before_start}일 전부터예요.</p>`;
+  }
+  return html;
+}
+
+function viewDone(date, n) {
+  const m = RULES.maintenance || { rules: [] };
+  return headHtml(date, '28일 완료') + `
+    <section class="card big-center">
+      <div class="dday">🎉</div>
+      <h2>28일 프로그램을 마쳤어요!</h2>
+      <p class="hint">정말 수고 많으셨어요.</p>
+    </section>
+    <section class="card">
+      <h2>유지기 안내 (${esc(m.weeks || '')})</h2>
+      ${listHtml(m.rules || [])}
+    </section>
+    <button class="primary big" data-action="tab" data-view="calendar">달력 보기</button>`;
+}
+
+// ===================================================================
+// 6. 단식일 옮기기, 4주차 횟수
+// ===================================================================
+function fastingControls(ctx) { return ''; }
+function week4Card(ctx) { return ''; }
+
+// ===================================================================
+// 7. 조정 (4일차 건너뛰기, 주차 반복, 준비기로 돌아가기)
+// ===================================================================
+function adjustNoticeCards(ctx) { return ''; }
+function weekEndCard(ctx) { return ''; }
+function week1ResetCard(ctx) { return ''; }
+
+// ===================================================================
+// 8. 달력
+// ===================================================================
+function viewCalendar() {
+  return `<section class="card">달력은 곧 만들어요.</section>`;
+}
+
+// ===================================================================
+// 9. 설정
+// ===================================================================
+function viewSettings() {
+  return `<section class="card">설정은 곧 만들어요.</section>`;
+}
+
+// ===================================================================
+// 10. 버튼 동작 연결, 시작
+// ===================================================================
+const Actions = {
+  'setup-start'() {
+    const v = $('#setup-start').value;
+    if (!DateUtil.isValid(v)) return showMessage('시작일을 골라 주세요.');
+    Store.settings = normalizeSettings({ startDate: v });
+    Store.saveSettings();
+    go('day', DateUtil.today());
+  },
+  tab(el) {
+    go(el.dataset.view, el.dataset.view === 'day' && !App.date ? DateUtil.today() : null);
+  },
+  prev() { go('day', DateUtil.add(App.date, -1)); },
+  next() { go('day', DateUtil.add(App.date, 1)); },
+  today() { go('day', DateUtil.today()); },
+  'toggle-desc'(el) {
+    const k = el.dataset.key;
+    App.openDesc[k] = !App.openDesc[k];
+    render();
+  },
+};
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  const fn = Actions[el.dataset.action];
+  if (fn) {
+    e.preventDefault();
+    fn(el);
+  }
+});
+
+document.addEventListener('change', e => {
+  const el = e.target;
+  if (el.dataset && el.dataset.check) {
+    Store.setChecked(App.date, el.dataset.check, el.checked);
+    render();
+    return;
+  }
+  const fn = el.dataset && Actions[el.dataset.change];
+  if (fn) fn(el);
+});
+
+$('#modal').addEventListener('click', e => {
+  if (e.target.id === 'modal') closeModal();
+});
+
+async function start() {
+  try {
+    const res = await fetch('rules.json', { cache: 'no-cache' });
+    RULES = await res.json();
+  } catch (e) {
+    $('#main').innerHTML = `<section class="card notice">
+      <b>rules.json을 불러오지 못했어요.</b>
+      <p>파일을 더블클릭해서 열면 이렇게 돼요. 로컬 서버나 GitHub Pages 주소로 열어 주세요.</p></section>`;
+    return;
+  }
+  $('#disclaimer').textContent = RULES.meta.disclaimer || '';
+  Store.load();
+  App.date = DateUtil.today();
+  render();
+
+  // 날짜가 바뀐 뒤 앱으로 돌아오면 '오늘'을 새로 계산
+  let lastToday = DateUtil.today();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    const t = DateUtil.today();
+    if (t !== lastToday) {
+      if (App.date === lastToday) App.date = t;
+      lastToday = t;
+      render();
+    }
+  });
+}
+
+start();
