@@ -1029,4 +1029,9 @@ async function start() {
   });
 }
 
+// 홈 화면 추가·오프라인 사용 (http/https로 열었을 때만)
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
 start();
