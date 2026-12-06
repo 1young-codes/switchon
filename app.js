@@ -753,8 +753,167 @@ function viewCalendar() {
 // 9. 설정
 // ===================================================================
 function viewSettings() {
-  return `<section class="card">설정은 곧 만들어요.</section>`;
+  const s = Store.settings;
+  const fs = RULES.fasting_settings;
+  let html = headHtml(DateUtil.today(), '설정');
+
+  // 시작일
+  html += `<section class="card"><h2>시작일</h2>
+    <p><input type="date" id="set-start" value="${esc(s.startDate)}"></p>
+    <button class="primary" data-action="save-start">시작일 저장</button>
+    <p class="hint">체크 기록은 날짜 기준으로 저장되어 있어 시작일을 바꿔도 지워지지 않아요.</p></section>`;
+
+  // 선택 항목
+  const optional = RULES.daily_tasks.filter(t => t.optional);
+  if (optional.length) {
+    html += `<section class="card"><h2>선택 항목</h2>`;
+    for (const t of optional) {
+      const on = !s.optionalOff.includes(t.id);
+      html += `<div class="check">
+        <input type="checkbox" id="opt_${esc(t.id)}" data-change="toggle-optional" data-id="${esc(t.id)}" ${on ? 'checked' : ''}>
+        <label for="opt_${esc(t.id)}">${esc(t.label)}</label></div>`;
+    }
+    html += `<p class="hint">끄면 할 일 목록과 완료율에서 빠져요.</p></section>`;
+  }
+
+  // 단식일 설정
+  html += `<section class="card"><h2>단식일 설정</h2>`;
+  for (const wk of RULES.weeks) {
+    if (!wk.fasting_per_week && !P.fastingDaysOfWeek(wk.week).length) continue;
+    const days = P.fastingDaysOfWeek(wk.week).map(k => k + '일차').join(', ') || '없음';
+    const changed = Array.isArray(s.fasting_overrides[String(wk.week)]);
+    html += `<div class="setting-line"><div class="grow"><b>${wk.week}주차</b>: ${esc(days)}
+      ${changed ? '<span class="badge">바꿈</span>' : ''}</div>
+      ${changed ? `<button data-action="reset-fasting" data-week="${wk.week}">기본값으로</button>` : ''}</div>`;
+  }
+  const counts = Object.keys(fs.week4_options).map(Number).sort((a, b) => a - b);
+  html += `<h3>4주차 단식 횟수: ${s.week4_count ? s.week4_count + '회' : `아직 안 고름 (기본 ${fs.week4_default}회)`}</h3>
+    <div class="row-buttons">
+      ${counts.map(c => `<button class="${s.week4_count === c ? 'active' : ''}" data-action="week4-pick" data-count="${c}">${c}회</button>`).join('')}
+    </div>
+    ${s.week4_count ? '<div class="row-buttons"><button data-action="week4-reset">다시 고르기 (고르기 전으로)</button></div>' : ''}
+    </section>`;
+
+  // 조정 기록
+  html += `<section class="card"><h2>조정 기록</h2>`;
+  if (!s.adjustments.length) {
+    html += `<p class="hint">없음</p>`;
+  } else {
+    s.adjustments.forEach((a, i) => {
+      html += `<div class="setting-line"><div class="grow">${esc(DateUtil.short(a.from))}부터 · ${esc(a.reason)}
+        <span class="hint">(${a.delta > 0 ? '+' : ''}${a.delta}일)</span></div>
+        <button data-action="undo-adjust" data-index="${i}">되돌리기</button></div>`;
+    });
+  }
+  html += `</section>`;
+
+  // 백업
+  html += `<section class="card"><h2>백업</h2>
+    <p class="hint">기록은 이 기기의 브라우저에만 저장돼요. 다른 기기로 옮기거나 보관하려면 내보내기 파일을 쓰세요.</p>
+    <div class="row-buttons">
+      <button data-action="export">기록 내보내기</button>
+      <button data-action="import">기록 불러오기</button>
+    </div>
+    <input type="file" id="import-file" accept="application/json,.json" data-change="import-file" hidden>
+  </section>`;
+
+  html += `<section class="card"><h2>초기화</h2>
+    <button class="warn big" data-action="clear-all">모든 기록 지우기</button></section>`;
+
+  html += `<p class="hint" style="padding:0 4px">규칙 데이터: ${esc(RULES.meta.version || '')}</p>`;
+  return html;
 }
+
+const Settings = {
+  saveStart() {
+    const v = $('#set-start').value;
+    if (!DateUtil.isValid(v)) return showMessage('날짜를 골라 주세요.');
+    if (v === Store.settings.startDate) return showMessage('지금 시작일과 같아요.');
+    const hasAdj = Store.settings.adjustments.length > 0;
+    openModal('시작일을 바꿀까요?',
+      `<p>${esc(DateUtil.label(v))}로 바꾸면 모든 날짜의 일차가 다시 계산돼요. 체크 기록은 날짜 기준이라 지워지지 않아요.</p>
+       ${hasAdj ? '<p><b>4일차 건너뛰기·주차 반복 같은 조정 기록은 지워져요.</b></p>' : ''}`, [
+        { label: '바꾸기', cls: 'primary', onClick() {
+          Store.settings.startDate = v;
+          Store.settings.adjustments = [];
+          Store.saveSettings();
+          closeModal();
+          render();
+        } },
+        { label: '취소' },
+      ]);
+  },
+
+  exportData() {
+    const data = {
+      app: 'switchon',
+      version: 1,
+      exportedAt: DateUtil.today(),
+      settings: Store.settings,
+      checks: Store.checks,
+    };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `switchon-backup-${DateUtil.today()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  importFile(input) {
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      let data;
+      try {
+        data = JSON.parse(reader.result);
+      } catch (e) {
+        return showMessage('JSON 파일을 읽지 못했어요.');
+      }
+      if (!data || data.app !== 'switchon' || !data.settings || !DateUtil.isValid(data.settings.startDate) || typeof data.checks !== 'object') {
+        return showMessage('스위치온 백업 파일이 아니에요.');
+      }
+      const days = Object.keys(data.checks || {}).length;
+      openModal('기록을 불러올까요?',
+        `<p>${esc(data.exportedAt || '')}에 내보낸 기록(체크한 날 ${days}일)으로 지금 기록을 <b>바꿔요</b>.</p>`, [
+          { label: '불러오기', cls: 'primary', onClick() {
+            Store.settings = normalizeSettings(data.settings);
+            Store.checks = data.checks || {};
+            Store.saveSettings();
+            Store.saveChecks();
+            closeModal();
+            showMessage('기록을 불러왔어요.');
+            render();
+          } },
+          { label: '취소' },
+        ]);
+    };
+    reader.readAsText(file);
+  },
+
+  clearAll() {
+    openModal('모든 기록을 지울까요?', '<p>시작일, 체크 기록, 단식일 설정이 모두 지워져요.</p>', [
+      { label: '지우기', cls: 'warn', onClick() {
+        openModal('정말 지울까요?', '<p>되돌릴 수 없어요. 필요하면 먼저 [기록 내보내기]로 백업하세요.</p>', [
+          { label: '모두 지우기', cls: 'warn', onClick() {
+            localStorage.removeItem(KEY_SETTINGS);
+            localStorage.removeItem(KEY_CHECKS);
+            Store.load();
+            closeModal();
+            go('day', DateUtil.today());
+          } },
+          { label: '취소' },
+        ]);
+      } },
+      { label: '취소' },
+    ]);
+  },
+};
 
 // ===================================================================
 // 10. 버튼 동작 연결, 시작
@@ -777,6 +936,36 @@ const Actions = {
   'fast-away'() { Fasting.moveAway(dayCtx()); },
   'week4-pick'(el) { Fasting.pickWeek4(Number(el.dataset.count)); },
   'open-date'(el) { go('day', el.dataset.date); },
+  'save-start'() { Settings.saveStart(); },
+  'toggle-optional'(el) {
+    const s = Store.settings;
+    s.optionalOff = s.optionalOff.filter(x => x !== el.dataset.id);
+    if (!el.checked) s.optionalOff.push(el.dataset.id);
+    Store.saveSettings();
+  },
+  'reset-fasting'(el) {
+    delete Store.settings.fasting_overrides[el.dataset.week];
+    Store.saveSettings();
+    render();
+  },
+  'week4-reset'() {
+    Store.settings.week4_count = null;
+    delete Store.settings.fasting_overrides['4'];
+    Store.saveSettings();
+    render();
+  },
+  'undo-adjust'(el) {
+    const a = Store.settings.adjustments[Number(el.dataset.index)];
+    if (!a) return;
+    openModal('조정을 되돌릴까요?', `<p>${esc(DateUtil.short(a.from))}부터 · ${esc(a.reason)}</p>`, [
+      { label: '되돌리기', cls: 'primary', onClick() { Adjust.remove(Number(el.dataset.index)); closeModal(); render(); } },
+      { label: '취소' },
+    ]);
+  },
+  export() { Settings.exportData(); },
+  import() { $('#import-file').click(); },
+  'import-file'(el) { Settings.importFile(el); },
+  'clear-all'() { Settings.clearAll(); },
   skip4() { Adjust.skipToDay4(dayCtx()); },
   'repeat-week'() { Adjust.repeatWeek(dayCtx()); },
   'back-to-prep'() { Adjust.backToPrep(); },
