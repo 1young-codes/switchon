@@ -596,9 +596,98 @@ function week4Card(ctx) {
 // ===================================================================
 // 7. 조정 (4일차 건너뛰기, 주차 반복, 준비기로 돌아가기)
 // ===================================================================
-function adjustNoticeCards(ctx) { return ''; }
-function weekEndCard(ctx) { return ''; }
-function week1ResetCard(ctx) { return ''; }
+const Adjust = {
+  // 조정값 추가: from 날짜 이상인 모든 날에 delta를 더함
+  add(from, delta, reason) {
+    const list = Store.settings.adjustments;
+    if (list.some(a => a.from === from && a.reason === reason)) {
+      showMessage('이미 같은 조정을 했어요. 되돌리려면 설정 화면의 조정 기록을 보세요.');
+      return false;
+    }
+    list.push({ from, delta, reason });
+    list.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+    Store.saveSettings();
+    return true;
+  },
+  remove(index) {
+    Store.settings.adjustments.splice(index, 1);
+    Store.saveSettings();
+  },
+
+  skipToDay4(ctx) {
+    const delta = 4 - ctx.n;
+    openModal('4일차로 넘어가기', `<p>오늘(${esc(DateUtil.short(ctx.date))})부터 4일차 식단으로 바꿔요. 설정 화면에서 되돌릴 수 있어요.</p>`, [
+      { label: '4일차로 넘어가기', cls: 'primary', onClick() {
+        closeModal();
+        if (Adjust.add(ctx.date, delta, '4일차로 건너뛰기')) render();
+      } },
+      { label: '취소' },
+    ]);
+  },
+
+  repeatWeek(ctx) {
+    const from = DateUtil.add(ctx.date, 1);
+    const reason = `${ctx.d.week}주차 반복`;
+    openModal(`${ctx.d.week}주차 한 번 더 하기`, `<p>${esc(DateUtil.short(from))}부터 ${ctx.n - 6}일차로 돌아가 ${ctx.d.week}주차를 다시 해요. 설정 화면에서 되돌릴 수 있어요.</p>`, [
+      { label: '한 번 더 하기', cls: 'primary', onClick() {
+        closeModal();
+        if (Adjust.add(from, -7, reason)) render();
+      } },
+      { label: '취소' },
+    ]);
+  },
+
+  backToPrep() {
+    const days = RULES.prep_phase ? RULES.prep_phase.days_before_start : 7;
+    const newStart = DateUtil.add(DateUtil.today(), days);
+    openModal('준비기로 돌아갈까요?', `<p>시작일을 ${esc(DateUtil.label(newStart))}로 바꿔요. 체크 기록은 남아요.</p>`, [
+      { label: '네, 돌아갈래요', cls: 'warn', onClick() {
+        openModal('정말 돌아갈까요?', '<p>지금까지의 일차 진행이 처음부터 다시 시작돼요. 4일차 건너뛰기·주차 반복 같은 조정 기록은 지워져요.</p>', [
+          { label: '준비기로 돌아가기', cls: 'warn', onClick() {
+            Store.settings.startDate = newStart;
+            Store.settings.adjustments = [];
+            Store.saveSettings();
+            closeModal();
+            go('day', DateUtil.today());
+          } },
+          { label: '취소' },
+        ]);
+      } },
+      { label: '취소' },
+    ]);
+  },
+};
+
+// 1~3일차: 4일차로 건너뛰기 (오늘 화면에서만)
+function adjustNoticeCards(ctx) {
+  if (ctx.n > 3) return '';
+  const btn = ctx.isToday
+    ? `<button class="big" data-action="skip4">4일차로 넘어가기</button>`
+    : `<p class="hint">이 버튼은 오늘 날짜 화면에서 누를 수 있어요.</p>`;
+  return `<section class="card notice">
+    <p>힘들거나 두통·무력감이 심하면 4일차 식단으로 넘어가도 돼요. 처음부터 4일차로 시작해도 됩니다.</p>
+    ${btn}</section>`;
+}
+
+// 주차 마지막 날(14일차, 21일차): 확인 문구 + 한 번 더 하기
+function weekEndCard(ctx) {
+  const lastDay = Math.max(...P.daysOfWeek(ctx.d.week));
+  if (ctx.n !== lastDay || !ctx.w.end_of_week_check) return '';
+  const canRepeat = DateUtil.add(ctx.date, 1) >= DateUtil.today();
+  const btn = canRepeat
+    ? `<button class="big" data-action="repeat-week">다음 주에 이 주차 한 번 더 하기</button>`
+    : '';
+  return `<section class="card notice"><h2>${ctx.d.week}주차 마무리 확인</h2>
+    <p>${esc(ctx.w.end_of_week_check)}</p>${btn}</section>`;
+}
+
+// 1주차: 준비기로 돌아가기
+function week1ResetCard(ctx) {
+  if (ctx.d.week !== 1) return '';
+  return `<section class="card">
+    <p>금기 음식을 먹었다면 준비기로 돌아가요.</p>
+    <button class="warn big" data-action="back-to-prep">준비기로 돌아가기</button></section>`;
+}
 
 // ===================================================================
 // 8. 달력
@@ -634,6 +723,9 @@ const Actions = {
   'fast-here'() { Fasting.moveHere(dayCtx()); },
   'fast-away'() { Fasting.moveAway(dayCtx()); },
   'week4-pick'(el) { Fasting.pickWeek4(Number(el.dataset.count)); },
+  skip4() { Adjust.skipToDay4(dayCtx()); },
+  'repeat-week'() { Adjust.repeatWeek(dayCtx()); },
+  'back-to-prep'() { Adjust.backToPrep(); },
   'toggle-desc'(el) {
     const k = el.dataset.key;
     App.openDesc[k] = !App.openDesc[k];
