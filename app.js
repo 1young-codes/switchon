@@ -692,8 +692,61 @@ function week1ResetCard(ctx) {
 // ===================================================================
 // 8. 달력
 // ===================================================================
+// 일차 → 날짜. 주차를 반복했으면 같은 일차가 여러 날짜에 나오므로 가장 최근 것을 씀
+function datesByDay() {
+  const map = {};
+  const count = {};
+  const s = Store.settings;
+  const extra = s.adjustments.reduce((sum, a) => sum + Math.abs(a.delta), 0);
+  const from = DateUtil.add(s.startDate, -extra - 7);
+  const total = 28 + extra * 2 + 14;
+  for (let i = 0; i < total; i++) {
+    const d = DateUtil.add(from, i);
+    const n = P.dayNumber(d);
+    if (n >= 1 && n <= 28) {
+      map[n] = d;
+      count[n] = (count[n] || 0) + 1;
+    }
+  }
+  return { map, count };
+}
+
 function viewCalendar() {
-  return `<section class="card">달력은 곧 만들어요.</section>`;
+  const today = DateUtil.today();
+  const { map, count } = datesByDay();
+  let html = headHtml(today, '28일 달력');
+  for (const wk of RULES.weeks) {
+    html += `<div class="cal-week-label">${wk.week}주차 · ${esc(wk.phase)}</div><div class="cal-grid">`;
+    for (const n of P.daysOfWeek(wk.week)) {
+      const date = map[n];
+      const fasting = P.isFasting(n);
+      if (!date) {
+        html += `<button class="cal-cell" disabled><span class="n">${n}</span><span class="d">건너뜀</span></button>`;
+        continue;
+      }
+      const cls = ['cal-cell'];
+      if (fasting) cls.push('fasting');
+      if (date === today) cls.push('today');
+      if (date <= today) {
+        const c = P.completion(date);
+        cls.push(c.done === 0 ? 'c-zero' : c.done >= c.total ? 'c-full' : 'c-part');
+      }
+      html += `<button class="${cls.join(' ')}" data-action="open-date" data-date="${date}">
+        <span class="n">${n}</span>
+        <span class="d">${esc(DateUtil.short(date).replace(/\(.\)/, ''))}${count[n] > 1 ? ' ×' + count[n] : ''}</span>
+        ${fasting ? '<span class="f">단식</span>' : ''}
+      </button>`;
+    }
+    html += `</div>`;
+  }
+  html += `<div class="cal-legend">
+    <span style="--sw:#ffebee">0%</span>
+    <span style="--sw:#fff59d">일부</span>
+    <span style="--sw:#a5d6a7">100%</span>
+    <span style="--sw:#fff">아직 안 온 날</span>
+  </div>
+  <p class="hint">주황 테두리는 단식일, 초록 테두리는 오늘이에요. ×2는 주차를 반복해서 두 번 지나는 날이에요(최근 날짜를 보여 줘요).</p>`;
+  return html;
 }
 
 // ===================================================================
@@ -723,6 +776,7 @@ const Actions = {
   'fast-here'() { Fasting.moveHere(dayCtx()); },
   'fast-away'() { Fasting.moveAway(dayCtx()); },
   'week4-pick'(el) { Fasting.pickWeek4(Number(el.dataset.count)); },
+  'open-date'(el) { go('day', el.dataset.date); },
   skip4() { Adjust.skipToDay4(dayCtx()); },
   'repeat-week'() { Adjust.repeatWeek(dayCtx()); },
   'back-to-prep'() { Adjust.backToPrep(); },
