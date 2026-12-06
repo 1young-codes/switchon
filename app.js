@@ -472,8 +472,126 @@ function viewDone(date, n) {
 // ===================================================================
 // 6. 단식일 옮기기, 4주차 횟수
 // ===================================================================
-function fastingControls(ctx) { return ''; }
-function week4Card(ctx) { return ''; }
+const Fasting = {
+  // 보고 있는 날짜(date, n)를 기준으로 같은 주의 k일차 날짜
+  dateOf(ctx, k) {
+    return DateUtil.add(ctx.date, k - ctx.n);
+  },
+
+  // 새 단식일 목록이 규칙에 맞는지. 맞으면 null, 아니면 이유 문구
+  check(week, list) {
+    const fs = RULES.fasting_settings;
+    for (const k of list) {
+      if ((fs.must_not_be || []).includes(k)) return `${k}일차는 단식일로 정할 수 없어요.`;
+    }
+    if (fs.no_consecutive_fasting_days) {
+      const all = list.slice();
+      for (const wk of RULES.weeks) {
+        if (wk.week !== week) all.push(...P.fastingDaysOfWeek(wk.week));
+      }
+      all.sort((a, b) => a - b);
+      for (let i = 1; i < all.length; i++) {
+        if (all[i] - all[i - 1] === 1) {
+          return `${all[i - 1]}일차와 ${all[i]}일차가 연이틀 단식이 돼요. 단식일 사이에는 일반 식사하는 날이 있어야 해요.`;
+        }
+      }
+    }
+    return null;
+  },
+
+  save(week, list) {
+    Store.settings.fasting_overrides[String(week)] = list.slice().sort((a, b) => a - b);
+    Store.saveSettings();
+  },
+
+  // 이 날(일반 날)을 단식일로: 같은 주의 아직 지나지 않은 단식일 하나를 고름
+  moveHere(ctx) {
+    const today = DateUtil.today();
+    const week = ctx.d.week;
+    const list = P.fastingDaysOfWeek(week);
+    if (!list.length) return showMessage('이 주에는 단식일이 없어요.');
+    const options = list.map(k => {
+      const kd = Fasting.dateOf(ctx, k);
+      const label = `${k}일차 ${DateUtil.short(kd)} 단식을 ${ctx.n}일차로`;
+      if (kd < today) return { label, disabled: true, why: '이미 지난 날이라 옮길 수 없어요.' };
+      const next = list.filter(x => x !== k).concat(ctx.n);
+      const err = Fasting.check(week, next);
+      if (err) return { label, disabled: true, why: err };
+      return {
+        label, cls: 'primary',
+        onClick() { Fasting.save(week, next); closeModal(); render(); },
+      };
+    });
+    options.push({ label: '취소' });
+    openModal(`${ctx.n}일차를 단식일로 바꾸기`, '<p>같은 주의 단식일 하나를 이 날로 옮겨요.</p>', options);
+  },
+
+  // 이 단식일을 같은 주의 다른 날로
+  moveAway(ctx) {
+    const today = DateUtil.today();
+    const week = ctx.d.week;
+    const list = P.fastingDaysOfWeek(week);
+    const options = P.daysOfWeek(week).filter(k => !list.includes(k)).map(k => {
+      const kd = Fasting.dateOf(ctx, k);
+      const label = `${k}일차 ${DateUtil.short(kd)}`;
+      if (kd < today) return { label, disabled: true, why: '이미 지난 날이에요.' };
+      const next = list.filter(x => x !== ctx.n).concat(k);
+      const err = Fasting.check(week, next);
+      if (err) return { label, disabled: true, why: err };
+      return {
+        label, cls: 'primary',
+        onClick() { Fasting.save(week, next); closeModal(); render(); },
+      };
+    });
+    options.push({ label: '취소' });
+    openModal(`${ctx.n}일차 단식을 다른 날로 옮기기`, '<p>옮길 날을 골라 주세요.</p>', options);
+  },
+
+  pickWeek4(count) {
+    Store.settings.week4_count = count;
+    delete Store.settings.fasting_overrides['4'];
+    Store.saveSettings();
+    render();
+  },
+};
+
+function dayCtx() {
+  const n = P.dayNumber(App.date);
+  const d = P.day(n);
+  return { date: App.date, n, d, w: P.week(d.week), fasting: P.isFasting(n), isToday: App.date === DateUtil.today() };
+}
+
+function fastingControls(ctx) {
+  if (!ctx.w.fasting_per_week && !P.fastingDaysOfWeek(ctx.d.week).length) return '';   // 1주차
+  if (ctx.date < DateUtil.today()) return '';                                           // 지난 날짜
+  const btn = ctx.fasting
+    ? `<button class="big" data-action="fast-away">단식일 다른 날로 옮기기</button>`
+    : `<button class="big" data-action="fast-here">이 날을 단식일로 바꾸기</button>`;
+  const days = P.fastingDaysOfWeek(ctx.d.week).map(k => k + '일차').join(', ') || '없음';
+  return `<section class="card"><h2>단식일 조정</h2>
+    <p class="hint">이번 주 단식일: ${esc(days)}</p>${btn}</section>`;
+}
+
+function week4Card(ctx) {
+  const fs = RULES.fasting_settings;
+  const s = Store.settings;
+  const show = ctx.n === fs.week4_choose_on_day || (ctx.d.week === 4 && !s.week4_count);
+  if (!show) return '';
+  const current = s.week4_count;
+  const counts = Object.keys(fs.week4_options).map(Number).sort((a, b) => a - b);
+  const buttons = counts.map(c => {
+    const isDefault = c === fs.week4_default;
+    const active = current === c ? 'active' : '';
+    return `<button class="${active}" data-action="week4-pick" data-count="${c}">${c}회${isDefault ? ' (기본)' : ''}</button>`;
+  }).join('');
+  const status = current
+    ? `${current}회를 골랐어요: ${P.fastingDaysOfWeek(4).map(k => k + '일차').join(', ')}`
+    : `아직 고르지 않았어요. 고르기 전에는 기본 ${fs.week4_default}회로 보여요.`;
+  return `<section class="card highlight"><h2>4주차 단식 횟수</h2>
+    ${listHtml(fs.week4_guide || [])}
+    <p class="hint">${esc(status)}</p>
+    <div class="row-buttons">${buttons}</div></section>`;
+}
 
 // ===================================================================
 // 7. 조정 (4일차 건너뛰기, 주차 반복, 준비기로 돌아가기)
@@ -513,6 +631,9 @@ const Actions = {
   prev() { go('day', DateUtil.add(App.date, -1)); },
   next() { go('day', DateUtil.add(App.date, 1)); },
   today() { go('day', DateUtil.today()); },
+  'fast-here'() { Fasting.moveHere(dayCtx()); },
+  'fast-away'() { Fasting.moveAway(dayCtx()); },
+  'week4-pick'(el) { Fasting.pickWeek4(Number(el.dataset.count)); },
   'toggle-desc'(el) {
     const k = el.dataset.key;
     App.openDesc[k] = !App.openDesc[k];
